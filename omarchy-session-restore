@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# omarchy-session-restore — Restore saved window layout
+# Usage: omarchy-session-restore [session-name]
+#   Default session name: "default"
+#   omarchy-session-restore --list    List saved sessions
+#
+# Notes:
+#   - Binds workspaces to monitors before launching apps.
+#   - Launches each app via uwsm-app, waits for window, positions it.
+#   - Restores Hyprland window groups (tabs) after all windows are launched.
+#   - Chrome is launched once per profile. Chrome shows a "Restore" CTA on
+#     startup (due to SIGQUIT close) — user clicks it to restore all tabs/windows.
+#
+# Known limitations / future work:
+#   - TODO: Match Chrome windows by tab title after restore to move specific
+#     windows into correct groups or workspaces (e.g., find_window_by_title).
+#   - TODO: Force Chrome auto-restore instead of requiring manual CTA click.
+#     Options: set "exit_type":"Normal" in Chrome Preferences before launch,
+#     or use --restore-last-session flag.
+
+set -euo pipefail
+
+SESSION_DIR="$HOME/.config/omarchy/sessions"
+SESSION_NAME="${1:-default}"
+
+if [[ "$SESSION_NAME" == "--list" ]]; then
+    echo "Saved sessions:"
+    shopt -s nullglob
+    for f in "$SESSION_DIR"/*.json; do
+        name=$(basename "$f" .json)
+        count=$(python3 -c "import json; print(len(json.load(open('$f'))['windows']))")
+        echo "  - $name ($count windows)"
+    done
+    shopt -u nullglob
+    exit 0
+fi
+
+SESSION_FILE="$SESSION_DIR/$SESSION_NAME.json"
+
+if [[ ! -f "$SESSION_FILE" ]]; then
+    echo "Error: session '$SESSION_NAME' not found at $SESSION_FILE"
+    echo "Available sessions:"
+    ls "$SESSION_DIR"/*.json 2>/dev/null | xargs -I{} basename {} .json | sed 's/^/  - /'
+    exit 1
+fi
+
+python3 - "$SESSION_FILE" <<'PYTHON'
+import json, shlex, subprocess, sys, time, os
+
+session_file = sys.argv[1]
+
+with open(session_file) as f:
+    session = json.load(f)
+
+windows = session["windows"]
+print(f"Restoring {len(windows)} window(s)...")
+
+def hyprctl(cmd):
+    subprocess.run(["hyprctl", "--batch", cmd], capture_output=True)
+
+def hyprctl_single(cmd):
+    subprocess.run(["hyprctl", "dispatch"] + cmd.split(), capture_output=True)
+
+def get_clients():
+    result = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True)
+    return json.loads(result.stdout)
+
+def find_new_window(before_addrs, win_class, timeout=8):
+    """Wait for a new window of the given class to appear."""
+    for _ in range(timeout * 5):
+        time.sleep(0.2)
+        clients = get_clients()
+        for c in clients:
+            if c["address"] not in before_addrs and c["class"] == win_class:
+                return c["address"]
+    return None
+
+# Bind workspaces to correct monitors before launching anything
+bound = set()
+for w in windows:
+    ws = w["workspace"]
+    mon = w["monitor"]
+    key = f"{ws}:{mon}"
+    if key not in bound and mon:
+        bound.add(key)
+        subprocess.run(
+            ["hyprctl", "dispatch", "moveworkspacetomonitor", str(ws), mon],
+            capture_output=True,
+        )
+print(f"Bound {len(bound)} workspace(s) to monitors.")
+
+# Get existing window addresses
+existing = {c["address"] for c in get_clients()}
+group_addrs = {}  # group_id -> [addresses]
+
+for w in windows:
+    launch_cmd = w["launch_cmd"]
+    win_class = w["class"]
+    workspace = w["workspace"]
+    monitor = w["monitor"]
+    pos = w["position"]
+    size = w["size"]
+    floating = w["floating"]
+    fullscreen = w.get("fullscreen", 0)
+
+    print(f"  Launching: {launch_cmd} -> monitor:{monitor} ws:{workspace}")
+
+    # Get current window addresses before launch
+    before = {c["address"] for c in get_clients()}
+
+    # Launch the app
+    subprocess.Popen(
+        ["uwsm-app", "--"] + shlex.split(launch_cmd),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    # Wait for the new window to appear
+    addr = find_new_window(before, win_class)
+    if not addr:
+        print(f"    Warning: window for '{win_class}' did not appear in time, skipping positioning")
+        continue
+
+    # Move to correct workspace on the correct monitor
+    batch_cmds = []
+    if monitor:
+        batch_cmds.append(f"dispatch moveworkspacetomonitor {workspace} {monitor}")
+    batch_cmds.append(f"dispatch movetoworkspacesilent {workspace},address:{addr}")
+
+    if floating:
+        batch_cmds.append(f"dispatch setfloating address:{addr}")
+        batch_cmds.append(f"dispatch movewindowpixel exact {pos[0]} {pos[1]},address:{addr}")
+        batch_cmds.append(f"dispatch resizewindowpixel exact {size[0]} {size[1]},address:{addr}")
+
+    if fullscreen == 1:
+        batch_cmds.append(f"dispatch fullscreen 1,address:{addr}")
+    elif fullscreen == 2:
+        batch_cmds.append(f"dispatch fullscreen 0,address:{addr}")
+
+    hyprctl(" ; ".join(batch_cmds))
+
+    # Track address for group restoration
+    group_id = w.get("group")
+    if group_id is not None:
+        group_addrs.setdefault(group_id, []).append(addr)
+
+    # Small delay between launches to let apps initialize
+    time.sleep(1.5)
+
+# Restore window groups
+if group_addrs:
+    print(f"\nRestoring {len(group_addrs)} window group(s)...")
+    for gid, addrs in group_addrs.items():
+        if len(addrs) < 2:
+            continue
+        # Focus first window and create a group
+        first = addrs[0]
+        hyprctl(f"dispatch focuswindow address:{first} ; dispatch togglegroup")
+        time.sleep(0.5)
+        # Move other windows into the group
+        for other in addrs[1:]:
+            # Focus the window to add, then move it into the group
+            hyprctl(f"dispatch focuswindow address:{other} ; dispatch moveintogroup l")
+            time.sleep(0.3)
+        print(f"  Group {gid}: {len(addrs)} windows grouped")
+
+print("\nSession restored! You may need to adjust tiled window order manually.")
+PYTHON

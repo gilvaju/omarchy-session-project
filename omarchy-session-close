@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# omarchy-session-close — Close all open windows gracefully
+# Usage: omarchy-session-close [--force]
+#   --force: kill windows that don't close within 5 seconds
+#
+# Notes:
+#   - Special workspaces (negative IDs) are skipped — those windows stay open.
+#   - Browsers are closed first via SIGQUIT so they save their session state.
+#     This allows Chrome to offer session restore on next launch.
+#   - Non-browser windows are closed via hyprctl dispatch closewindow.
+
+set -euo pipefail
+
+FORCE=false
+[[ "${1:-}" == "--force" ]] && FORCE=true
+
+python3 - "$FORCE" <<'PYTHON'
+import json, subprocess, sys, time, os
+
+force = sys.argv[1] == "True"
+
+def get_clients():
+    result = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True)
+    return json.loads(result.stdout)
+
+clients = [c for c in get_clients() if c["workspace"]["id"] >= 0]
+
+if not clients:
+    print("No windows to close.")
+    sys.exit(0)
+
+print(f"Closing {len(clients)} window(s) (skipping special workspaces)...")
+
+# Close browsers first via SIGQUIT (graceful quit that preserves session)
+browser_classes = {"google-chrome", "chromium", "brave-browser", "firefox"}
+browser_pids = set()
+for c in clients:
+    if c["class"] in browser_classes:
+        pid = c.get("pid", 0)
+        if pid and pid not in browser_pids:
+            browser_pids.add(pid)
+            print(f"  Quitting browser (PID {pid}): {c['class']}")
+            try:
+                os.kill(pid, 3)  # SIGQUIT — Chrome saves session on quit
+            except ProcessLookupError:
+                pass
+
+if browser_pids:
+    time.sleep(2)
+
+# Close remaining non-browser windows via hyprctl
+for c in [c for c in get_clients() if c["workspace"]["id"] >= 0]:
+    addr = c["address"]
+    title = c["title"][:50]
+    win_class = c["class"]
+    print(f"  Closing: {win_class} — {title}")
+    subprocess.run(["hyprctl", "dispatch", "closewindow", f"address:{addr}"],
+                   capture_output=True)
+
+# Wait for windows to close
+time.sleep(2)
+
+remaining = get_clients()
+if remaining and force:
+    print(f"\n{len(remaining)} window(s) still open, force killing...")
+    for c in remaining:
+        pid = c.get("pid", 0)
+        if pid:
+            print(f"  Killing PID {pid}: {c['class']}")
+            try:
+                os.kill(pid, 15)  # SIGTERM
+            except ProcessLookupError:
+                pass
+    time.sleep(1)
+    # SIGKILL anything still alive
+    for c in get_clients():
+        pid = c.get("pid", 0)
+        if pid:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+elif remaining:
+    print(f"\n{len(remaining)} window(s) didn't close (use --force to kill them):")
+    for c in remaining:
+        print(f"  - {c['class']}: {c['title'][:50]}")
+else:
+    print("\nAll windows closed.")
+PYTHON

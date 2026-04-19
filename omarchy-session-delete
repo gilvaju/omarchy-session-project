@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# omarchy-session-delete — Delete saved sessions interactively
+# Usage: omarchy-session-delete [session-name]
+#   Without arguments: interactive selection
+
+set -euo pipefail
+
+SESSION_DIR="$HOME/.config/omarchy/sessions"
+
+if [[ ! -d "$SESSION_DIR" ]]; then
+    echo "No sessions directory found."
+    exit 0
+fi
+
+# If session name provided, delete directly
+if [[ -n "${1:-}" ]]; then
+    SESSION_FILE="$SESSION_DIR/$1.json"
+    if [[ ! -f "$SESSION_FILE" ]]; then
+        echo "Session '$1' not found."
+        exit 1
+    fi
+    rm "$SESSION_FILE"
+    echo "Deleted session: $1"
+    exit 0
+fi
+
+# Interactive mode
+shopt -s nullglob
+files=("$SESSION_DIR"/*.json)
+shopt -u nullglob
+
+if [[ ${#files[@]} -eq 0 ]]; then
+    echo "No saved sessions."
+    exit 0
+fi
+
+echo "Saved sessions:"
+for i in "${!files[@]}"; do
+    name=$(basename "${files[$i]}" .json)
+    count=$(python3 -c "import json; print(len(json.load(open('${files[$i]}'))['windows']))")
+    mod=$(date -r "${files[$i]}" '+%Y-%m-%d %H:%M')
+    echo "  $i: $name ($count windows) — saved $mod"
+done
+
+echo ""
+echo "Enter numbers to delete (e.g., '0 2 3'), or 'q' to cancel:"
+read -rp "> " answer
+
+if [[ "$answer" == "q" || -z "$answer" ]]; then
+    echo "Cancelled."
+    exit 0
+fi
+
+for idx in $answer; do
+    if [[ "$idx" =~ ^[0-9]+$ ]] && [[ "$idx" -lt ${#files[@]} ]]; then
+        name=$(basename "${files[$idx]}" .json)
+        rm "${files[$idx]}"
+        echo "Deleted: $name"
+    else
+        echo "Invalid index: $idx"
+    fi
+done

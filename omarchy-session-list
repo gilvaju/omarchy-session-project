@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# omarchy-session-list — List saved sessions
+# Usage: omarchy-session-list
+
+set -euo pipefail
+
+SESSION_DIR="$HOME/.config/omarchy/sessions"
+
+if [[ ! -d "$SESSION_DIR" ]]; then
+    echo "No sessions directory found."
+    exit 0
+fi
+
+shopt -s nullglob
+files=("$SESSION_DIR"/*.json)
+shopt -u nullglob
+
+if [[ ${#files[@]} -eq 0 ]]; then
+    echo "No saved sessions."
+    exit 0
+fi
+
+echo "Saved sessions:"
+for f in "${files[@]}"; do
+    name=$(basename "$f" .json)
+    count=$(python3 -c "import json; print(len(json.load(open('$f'))['windows']))")
+    mod=$(date -r "$f" '+%Y-%m-%d %H:%M')
+    echo "  $name ($count windows) — saved $mod"
+done

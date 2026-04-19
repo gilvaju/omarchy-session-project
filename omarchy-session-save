@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+# omarchy-session-save — Save current window layout (apps, positions, workspaces, monitors)
+# Usage: omarchy-session-save [session-name]
+#   Default session name: "default"
+#
+# Notes:
+#   - Chrome windows are saved once per profile (--profile-directory).
+#     Chrome restores all its windows/tabs per profile via its own session manager.
+#   - When multiple Chrome profiles exist, the script asks which are active.
+#   - If a Chrome window is in a Hyprland group, the script asks which profile
+#     the grouped window belongs to, so the group can be restored.
+#   - Special workspaces (negative IDs) are ignored.
+#
+# Known limitations / future work:
+#   - TODO: Identify Chrome windows by active tab title to move specific windows
+#     into groups or workspaces on restore (currently groups by address only).
+#   - TODO: Investigate forcing Chrome session restore after launch (currently
+#     Chrome shows a "Restore" CTA button instead of auto-restoring tabs when
+#     closed via SIGQUIT). Look into --restore-last-session flag or
+#     manipulating Chrome's Preferences "exit_type" before launch.
+
+set -euo pipefail
+
+SESSION_DIR="$HOME/.config/omarchy/sessions"
+SESSION_NAME="${1:-default}"
+SESSION_FILE="$SESSION_DIR/$SESSION_NAME.json"
+
+mkdir -p "$SESSION_DIR"
+
+python3 - "$SESSION_FILE" <<'PYTHON'
+import json, os, shlex, sys
+
+session_file = sys.argv[1]
+clients = json.loads(os.popen("hyprctl clients -j").read())
+monitors = json.loads(os.popen("hyprctl monitors -j").read())
+
+# Build monitor map: id -> name
+monitor_map = {m["id"]: m["name"] for m in monitors}
+
+# Track seen PIDs to deduplicate (e.g., Chrome has one process, many windows)
+seen_launch = {}
+windows = []
+
+# Build group map: assign a numeric group ID to each set of grouped windows
+group_map = {}  # address -> group_id
+seen_groups = {}  # frozenset of addresses -> group_id
+group_counter = 0
+for c in clients:
+    addr = c["address"]
+    grouped = c.get("grouped", [])
+    if len(grouped) > 1:
+        key = frozenset(grouped)
+        if key not in seen_groups:
+            seen_groups[key] = group_counter
+            group_counter += 1
+        group_map[addr] = seen_groups[key]
+
+for c in clients:
+    # Skip special workspaces (negative IDs are scratch/special)
+    ws_id = c["workspace"]["id"]
+    if ws_id < 0:
+        continue
+
+    pid = c.get("pid", 0)
+    win_class = c["class"]
+    title = c["title"]
+    monitor_name = monitor_map.get(c["monitor"], "")
+
+    # Determine launch command based on app class
+    cwd = ""
+    launch_cmd = ""
+
+    if pid:
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            pass
+
+    if win_class == "code":
+        # Extract project name from title: "file - PROJECT - Visual Studio Code"
+        parts = title.rsplit(" - Visual Studio Code", 1)[0]
+        project_name = parts.rsplit(" - ", 1)[-1] if " - " in parts else parts
+
+        # Search for actual project directory
+        project_dir = ""
+        for search_root in [os.path.expanduser("~/Projects")]:
+            for root, dirs, files in os.walk(search_root):
+                if os.path.basename(root) == project_name:
+                    project_dir = root
+                    break
+                # Limit depth
+                if root.count(os.sep) - search_root.count(os.sep) >= 3:
+                    dirs.clear()
+            if project_dir:
+                break
+
+        if not project_dir:
+            project_dir = cwd
+
+        # Deduplicate VS Code windows by project
+        dedup_key = f"code:{project_dir}"
+        if dedup_key in seen_launch:
+            continue
+        seen_launch[dedup_key] = True
+        launch_cmd = f"code {project_dir}"
+
+    elif win_class in ("google-chrome", "chromium", "brave-browser", "firefox"):
+        # Skip browser windows here — handled interactively after the loop
+        continue
+
+    elif win_class == "Alacritty":
+        launch_cmd = f"alacritty --working-directory={cwd}" if cwd else "alacritty"
+
+    elif win_class == "kitty":
+        launch_cmd = f"kitty --directory {cwd}" if cwd else "kitty"
+
+    elif win_class == "ghostty":
+        launch_cmd = f"ghostty --working-directory={cwd}" if cwd else "ghostty"
+
+    elif win_class in ("org.gnome.Nautilus", "thunar", "dolphin"):
+        launch_cmd = win_class.split(".")[-1].lower()
+
+    elif win_class == "Spotify" or win_class == "spotify":
+        dedup_key = "spotify"
+        if dedup_key in seen_launch:
+            continue
+        seen_launch[dedup_key] = True
+        launch_cmd = "spotify"
+
+    else:
+        # Generic: try to use class name as command
+        dedup_key = f"generic:{win_class}"
+        if dedup_key in seen_launch:
+            continue
+        seen_launch[dedup_key] = True
+        launch_cmd = win_class.lower()
+
+    win_entry = {
+        "class": win_class,
+        "title": title[:80],
+        "launch_cmd": launch_cmd,
+        "workspace": ws_id,
+        "monitor": monitor_name,
+        "position": c["at"],
+        "size": c["size"],
+        "floating": c["floating"],
+        "fullscreen": c.get("fullscreen", 0),
+    }
+    addr = c["address"]
+    if addr in group_map:
+        win_entry["group"] = group_map[addr]
+    windows.append(win_entry)
+
+# --- Handle browser windows interactively ---
+browser_classes = ("google-chrome", "chromium", "brave-browser", "firefox")
+browser_map = {
+    "google-chrome": "google-chrome-stable",
+    "chromium": "chromium",
+    "brave-browser": "brave",
+    "firefox": "firefox",
+}
+
+browser_windows = [
+    c for c in clients
+    if c["class"] in browser_classes and c["workspace"]["id"] >= 0
+]
+
+if browser_windows:
+    # Load available Chrome profiles from Local State
+    profiles = {}
+    local_state_path = os.path.expanduser("~/.config/google-chrome/Local State")
+    if os.path.exists(local_state_path):
+        try:
+            ls = json.load(open(local_state_path))
+            info_cache = ls.get("profile", {}).get("info_cache", {})
+            for prof_dir, info in info_cache.items():
+                profiles[prof_dir] = info.get("name", prof_dir)
+        except (json.JSONDecodeError, KeyError):
+            pass
+
+    # Group browser windows by class
+    by_class = {}
+    for bw in browser_windows:
+        by_class.setdefault(bw["class"], []).append(bw)
+
+    for browser_class, bwins in by_class.items():
+        base_cmd = browser_map.get(browser_class, browser_class)
+        prof_list = list(profiles.items())
+
+        def make_browser_entry(bw, cmd):
+            entry = {
+                "class": bw["class"],
+                "title": bw["title"][:80],
+                "launch_cmd": cmd,
+                "workspace": bw["workspace"]["id"],
+                "monitor": monitor_map.get(bw["monitor"], ""),
+                "position": bw["at"],
+                "size": bw["size"],
+                "floating": bw["floating"],
+                "fullscreen": bw.get("fullscreen", 0),
+            }
+            addr = bw["address"]
+            if addr in group_map:
+                entry["group"] = group_map[addr]
+            return entry
+
+        if len(profiles) <= 1:
+            # Single profile — no need to ask
+            prof_dir = prof_list[0][0] if prof_list else "Default"
+            cmd = f"{base_cmd} --profile-directory={shlex.quote(prof_dir)}"
+            windows.append(make_browser_entry(bwins[0], cmd))
+            continue
+
+        # Multiple profiles — ask which are active
+        print(f"\nChrome profiles ({len(bwins)} windows open):")
+        for i, (prof_dir, prof_name) in enumerate(prof_list):
+            print(f"  {i}: {prof_name} ({prof_dir})")
+
+        print(f"\nWhich profiles are in use? (e.g., '0 1' or Enter for all)")
+        tty = open("/dev/tty")
+        answer = tty.readline().strip()
+
+        if not answer:
+            chosen = list(range(len(prof_list)))
+        else:
+            chosen = [int(x.strip()) for x in answer.split() if x.strip().isdigit()]
+
+        # Check if any browser windows are in groups
+        grouped_bwins = [bw for bw in bwins if bw["address"] in group_map]
+        grouped_profile = None
+
+        if grouped_bwins and len(chosen) > 1:
+            grp_titles = [bw["title"][:60] for bw in grouped_bwins]
+            print(f"\nBrowser window in group: {grp_titles[0]}")
+            print(f"Which profile is this grouped window? (number)")
+            for i in chosen:
+                print(f"  {i}: {prof_list[i][1]}")
+            grouped_answer = tty.readline().strip()
+            if grouped_answer.isdigit():
+                grouped_profile = int(grouped_answer)
+
+        tty.close()
+
+        for idx in chosen:
+            if idx >= len(prof_list):
+                continue
+            prof_dir = prof_list[idx][0]
+            cmd = f"{base_cmd} --profile-directory={shlex.quote(prof_dir)}"
+            if idx == grouped_profile and grouped_bwins:
+                # Use the grouped window so group info is preserved
+                windows.append(make_browser_entry(grouped_bwins[0], cmd))
+            else:
+                # Use first non-grouped window, or fallback to first
+                non_grouped = [bw for bw in bwins if bw["address"] not in group_map]
+                bw = non_grouped[0] if non_grouped else bwins[0]
+                windows.append(make_browser_entry(bw, cmd))
+
+session = {
+    "monitors": [
+        {"name": m["name"], "width": m["width"], "height": m["height"],
+         "x": m["x"], "y": m["y"]}
+        for m in monitors
+    ],
+    "windows": windows,
+}
+
+with open(session_file, "w") as f:
+    json.dump(session, f, indent=2, ensure_ascii=False)
+
+print(f"\nSession saved: {session_file}")
+print(f"  {len(monitors)} monitor(s), {len(windows)} window(s)")
+for w in windows:
+    print(f"  - [{w['monitor']} ws:{w['workspace']}] {w['launch_cmd']}")
+PYTHON
